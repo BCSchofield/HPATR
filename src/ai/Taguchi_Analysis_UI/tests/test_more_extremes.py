@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -168,7 +169,10 @@ def _measure(run: Path, out: Path, images: str | None):
            "--sixteen-bit-dir", str(raw / "frames" / "16bit"), "--score-thresh", "0.30",
            "--out-dir", str(out), "--n-boot", "20", "--sharpness-rule"] + (["--images", images] if images else [])
     # (2.2.0 on purpose: these synthetic runs model focus by pale discs, which is 2.x's rule)
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    # the synthetic run has no run_summary and no dated path: it names its optics, as a tool on old data does
+    # (two real profiles since 2026-12-01)
+    env = {**os.environ, "HPATR_OPTICS_PROFILE": "lens1_2026-10"}
+    p = subprocess.run(cmd, capture_output=True, text=True, env=env)
     assert p.returncode == 0, p.stdout[-2000:] + p.stderr[-2000:]
     return p.stdout
 
@@ -398,7 +402,8 @@ dmc = spec.rdc_module("draw_more_classical")
 def _classical(run: Path, out: Path):
     cmd = [sys.executable, "-W", "ignore", str(Path(dmc.__file__).with_name("classical_liquid.py")), "--root",
            str(run), "--out-dir", str(out), "--score-thresh", "0.30", "--images-mode", "extremes", "--sharpness-rule"]
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    p = subprocess.run(cmd, capture_output=True, text=True,
+                       env={**os.environ, "HPATR_OPTICS_PROFILE": "lens1_2026-10"})   # as _measure
     assert p.returncode == 0, p.stdout[-2000:] + p.stderr[-2000:]
 
 
@@ -424,7 +429,8 @@ def test_the_classical_pass_draws_the_busiest_frames_and_the_deck_uses_them(copy
     assert ex2["most_total"][1]["drawn"] == "measure_run" and deck._drawn_text([ex2]) == deck.MIXED_DRAWN
 
 
-def test_the_classical_backfill_draws_only_and_refuses_a_run_whose_numbers_move(copy, tmp_path):
+def test_the_classical_backfill_draws_only_and_refuses_a_run_whose_numbers_move(copy, tmp_path, monkeypatch):
+    monkeypatch.setenv("HPATR_OPTICS_PROFILE", "lens1_2026-10")       # the backfill's own classical_liquid runs too
     run, meas = copy
     liq = run / "shadowgraph" / "analysis" / "liquid_0.30"
     _classical(run, liq)

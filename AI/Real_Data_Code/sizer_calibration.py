@@ -331,6 +331,137 @@ def build_table(rows: list[dict], e: dict, chi_grid=CHI_GRID) -> dict:
     return T
 
 
+# ---- the PS20 reticle's chrome dots (profile v2, 2026-12-01; docs/notes/2026-11-23_reticle_analysis_plan.md) --------
+#
+# reticle_calibration Phase 3 measured each dot at each depth as the beads were. Two things differ from a sphere
+# (Ben, 2026-12-01):
+#   * a chrome disc's blur grows ~6 % slower with depth than a glass sphere's: each dot row is filed under the chi a
+#     SPHERE shows at the same distance from focus (each day's own fitted focus; the beads' chi(z), the solid groups'
+#     median), not under its own;
+#   * its edge sits differently: the dots give how the reading GROWS with blur (and with size), the in-focus edge is
+#     the sphere's. One constant per size measure is taken off every dot reading so that the small dots read, at
+#     focus, what the beads' common edge offset makes a sphere read: zero on average. It is measured as the beads'
+#     edge is (each size one vote) on DOT_EDGE_SIZES_UM, where Blaisot's correction is flat with size (Phase 3's
+#     synthetic column). Not from one bead batch: each batch reads +-4 % of its own at focus (v1's edge table; the
+#     56.28 um batch +4 %). The pairs (DOT_PAIR, DOT_PAIR_CHECK) are reported as cross-checks.
+# Only the table changes: the edge, chi_sharp, the depth and the checks stay the beads'.
+
+DOT_EDGE_SIZES_UM = (56.0, 79.2, 112.0)   # the small dots that set the chrome-to-sphere edge shift
+DOT_PAIR = (56.0, 56.28)         # a dot and a bead batch of about its size, compared at matched depth (reported)
+DOT_PAIR_CHECK = (79.2, 76.39)   # a second pair, reported (2 beads only)
+DOT_FOCUS_MM = 1.0               # 'at focus': within this of focus (a sphere's chi <= ~16.5 um, the beads' SHARP_CHI)
+DOT_MIN_UM = 70.0                # dots this big and up make table rows (the 56.28 um beads already cover 56)
+DOT_REPLACES_THIN = 0.10         # a thin bead node within 10 % of a dot node gives way to it (76.39 -> 79.2)
+
+
+def read_reticle(d: Path) -> list[dict]:
+    """reticle_calibration Phase 3's rows the table would use (use_for_table)."""
+    return [r for r in read_csv(Path(d) / "reticle_through_focus.csv")
+            if r.get("use_for_table") is True and _ok(r.get("chi_table_um"))]
+
+
+def sphere_curve(B: dict) -> dict:
+    """The blur a sphere shows against its distance from focus: the median over the solid bead groups of chi_fit's
+    chi0 and k each side (each group's own zf taken out)."""
+    fits = []
+    for g in sorted({r["group"] for r in B["through"]}):
+        for s in sorted({r["certified_um"] for r in B["through"] if r["group"] == g}):
+            rows = [r for r in B["through"] if r["group"] == g and r["certified_um"] == s]
+            zs = sorted({r["z_mm"] for r in rows})
+            f = chi_fit(zs, [_med([r.get("chi_um") for r in rows if r["z_mm"] == z]) for z in zs])
+            if f:
+                fits.append({**f, "group": g, "certified_um": s, "beads": len({r.get("bead") for r in rows})})
+    solid = [f for f in fits if f["beads"] >= MIN_BEADS] or fits
+    return {"chi0_um": _med([f["chi0_um"] for f in solid]), "k_minus": _med([f["k_minus_um_per_mm"] for f in solid]),
+            "k_plus": _med([f["k_plus_um_per_mm"] for f in solid]), "fits": fits,
+            "from": [f"{f['group']} {f['certified_um']:g}" for f in solid]}
+
+
+def sphere_chi(u: float, c: dict) -> float:
+    k = c["k_minus"] if u < 0 else c["k_plus"]
+    return math.sqrt(c["chi0_um"] ** 2 + (k * u) ** 2)
+
+
+def _bead_delta(B: dict, curve: dict, e: dict, s: float):
+    """Delta against the distance from focus for the beads of size s (their own group's zf), or None."""
+    f = next((x for x in curve["fits"] if x["certified_um"] == s), None)
+    rows = [r for r in B["through"] if r["certified_um"] == s]
+    if f is None or not rows:
+        return None
+    zs = sorted({r["z_mm"] for r in rows})
+    u = np.array([z - f["zf_mm"] for z in zs])
+    d = np.array([_med([base_size(r, e) - s for r in rows if r["z_mm"] == z]) for z in zs])
+    ok = np.isfinite(d)
+    return (lambda x: float(np.interp(x, u[ok], d[ok]))) if ok.sum() >= 3 else None
+
+
+def dot_rows(dots: list[dict], B: dict, e: dict, curve: dict) -> tuple[list[dict], dict]:
+    """The dots as table rows for one size measure (e: its edge): chi = a sphere's at the same distance from focus;
+    the reading less the chrome-to-sphere edge shift."""
+    col = e["column"]
+    by = {}
+    for r in dots:
+        by.setdefault(r["nominal_um"], []).append(r)
+    zf = []
+    for s, rr in by.items():
+        f = chi_fit([r["z_mm"] for r in rr], [r["chi_table_um"] for r in rr]) if len(rr) >= 5 else {}
+        if f:
+            zf.append(f["zf_mm"])
+    zf_dot = _med(zf)
+
+    def shift_curve(pair):
+        ds, bs = pair
+        bd = _bead_delta(B, curve, e, bs)
+        if bd is None:
+            return []
+        return sorted((r["z_mm"] - zf_dot, base_size(r, e) - ds - bd(r["z_mm"] - zf_dot))
+                      for r in by.get(ds, []) if _ok(r.get(col)))
+
+    sc_main, sc_check = shift_curve(DOT_PAIR), shift_curve(DOT_PAIR_CHECK)
+    votes = {s: _med([base_size(r, e) - s for r in by.get(s, []) if abs(r["z_mm"] - zf_dot) <= DOT_FOCUS_MM
+                      and _ok(r.get(col))]) for s in DOT_EDGE_SIZES_UM}
+    votes = {s: v for s, v in votes.items() if _ok(v)}
+    shift = _med(list(votes.values())) if votes else float("nan")
+    near = [v for u, v in sc_main if abs(u) <= DOT_FOCUS_MM]
+    rows = []
+    for s, rr in sorted(by.items()):
+        if s < DOT_MIN_UM:
+            continue
+        for r in rr:
+            if not _ok(r.get(col)):
+                continue
+            u = r["z_mm"] - zf_dot
+            rows.append({"certified_um": s, "chi_um": sphere_chi(u, curve), col: r[col] - shift, "z_mm": r["z_mm"],
+                         "group": "reticle", "bead": int(r.get("dot") or 0), "chi_dot_um": r["chi_table_um"]})
+    info = {"zf_dot_mm": round(zf_dot, 3), "shift_um": round(shift, 3),
+            "shift_votes_um": {f"{s:g}": round(v, 3) for s, v in votes.items()},
+            "pair_near_focus_um": round(_med(near), 3) if near else None, "shift_n": len(near),
+            "shift_by_u": [[round(u, 2), round(v, 3)] for u, v in sc_main],
+            "check_by_u": [[round(u, 2), round(v, 3)] for u, v in sc_check],
+            "check_near_focus_um": round(_med([v for u, v in sc_check if abs(u) <= DOT_FOCUS_MM]), 3)
+            if sc_check else None,
+            "nodes_um": sorted(s for s in by if s >= DOT_MIN_UM)}
+    return rows, info
+
+
+def _with_dots(rows: list[dict], extra: list[dict]) -> tuple[list[dict], list[float]]:
+    """The bead rows plus the dot rows; a thin bead node within DOT_REPLACES_THIN of a dot node gives way to it."""
+    dot_nodes = sorted({r["certified_um"] for r in extra})
+    thin = {s for s in {r["certified_um"] for r in rows}
+            if len({(r["group"], r.get("bead")) for r in rows if r["certified_um"] == s}) < MIN_BEADS}
+    drop = sorted(s for s in thin if any(abs(d / s - 1) <= DOT_REPLACES_THIN for d in dot_nodes))
+    return [r for r in rows if r["certified_um"] not in drop] + extra, drop
+
+
+def _mark_dot_nodes(T: dict, dot_nodes: list[float], dropped: list[float]) -> None:
+    """Which nodes are dots. A dot node is one object measured at every depth, not a thin batch of beads: it is left
+    out of the thin list (chi_sharp and the scatter stay the beads', as before)."""
+    T["source"] = ["reticle dot" if s in dot_nodes else "beads" for s in T["nodes_um"]]
+    T["thin_nodes_um"] = [s for s, b, src in zip(T["nodes_um"], T["beads"], T["source"])
+                          if src == "beads" and b < MIN_BEADS]
+    T["replaced_by_dots_um"] = dropped
+
+
 # ---- the checks ------------------------------------------------------------------------------------------
 
 def _bands(bands=BANDS):
@@ -485,17 +616,26 @@ def table_scatter(T: dict) -> float:
     return float(np.median(v)) if v else float("nan")
 
 
-def candidates(B: dict, e: dict) -> dict:
-    """Both size measures carried through: table, chi_sharp and the falling check, so the report shows both."""
+def candidates(B: dict, e: dict, dots: list[dict] | None = None, curve: dict | None = None) -> dict:
+    """Both size measures carried through: table, chi_sharp and the falling check, so the report shows both. With the
+    reticle's dots (profile v2), each measure's table also holds the dot rows (dot_rows)."""
     out = {}
     for b in BASES:
         eb = {**e, "base": b, "offset_um": e["bases"][b]["offset_um"], "column": BASES[b][0]}
-        T = build_table(B["through"], eb)
+        info = None
+        if dots:
+            extra, info = dot_rows(dots, B, eb, curve)
+            rows, dropped = _with_dots(B["through"], extra)
+            T = build_table(rows, eb)
+            _mark_dot_nodes(T, info["nodes_um"], dropped)
+        else:
+            T = build_table(B["through"], eb)
         cs = chi_sharp_from(T)
         ck = falling_check(B["falling"], eb, T, cs)
         lim, why = check_limit(ck)
         inside = [x for v in ck.values() for x in v if x["rule_pct"] is not None and lim and x["band"][1] <= lim]
         out[b] = {"edge": eb, "table": T, "chi_sharp_um": cs, "check": ck, "check_limit_um": lim, "check_why": why,
+                  "dots": info,
                   "at_focus_worst_pct": e["bases"][b]["max_abs_bias_pct"],
                   "static_scatter_pct": round(100 * table_scatter(T), 2),
                   "check_worst_pct": round(max(abs(x["rule_pct"]) for x in inside), 1) if inside else None,
@@ -529,14 +669,24 @@ def d_min_for(chi_sharp: float, provisional: dict) -> tuple[float | None, str]:
 
 
 def analyse(dirs, out: Path, profile: dict, pours: Path | None = None, pour_csv: Path | None = None,
-            frame_step: int = 1) -> dict:
+            frame_step: int = 1, reticle: Path | None = None, base_forced: str | None = None) -> dict:
     B = read_beads(dirs)
     if not B["through"]:
         raise SystemExit("no beads_through_focus.csv rows in " + ", ".join(map(str, dirs)))
     out.mkdir(parents=True, exist_ok=True)
     e = edge(B["at_focus"], B["falling"])
-    cands = candidates(B, e)
+    dots = read_reticle(reticle) if reticle else None
+    if reticle and not dots:
+        raise SystemExit(f"no usable rows in {Path(reticle) / 'reticle_through_focus.csv'}")
+    curve = sphere_curve(B) if dots else None
+    cands = candidates(B, e, dots, curve)
     base, why_base = choose_base(cands)
+    if base_forced:
+        if base_forced not in BASES:
+            raise SystemExit(f"--base must be one of {', '.join(BASES)}")
+        why_base = (f"set with --base {base_forced} (the rule alone would pick {base}: {why_base})"
+                    if base_forced != base else f"set with --base {base_forced} (the rule agrees: {why_base})")
+        base = base_forced
     e = cands[base]["edge"]
 
     # blur against depth, depth and direct bias, per slide and size
@@ -614,6 +764,7 @@ def analyse(dirs, out: Path, profile: dict, pours: Path | None = None, pour_csv:
 
     R = {"version": VERSION, "made": datetime.now().isoformat(timespec="seconds"), "inputs": B["sources"],
          "tau": B["tau"], "stage_end_dropped": B["dropped"], "edge": e, "base_chosen_because": why_base,
+         "base_forced": base_forced,
          "candidates": {b: {k: v for k, v in c.items() if k not in ("edge", "table")} for b, c in cands.items()},
          "chi_of_z": fits, "chi0_um": round(chi0, 2), "chi_k_um_per_mm": round(kk, 2),
          "depth": {k: {"certified_um": v["certified_um"], "beads": v["beads"],
@@ -622,6 +773,9 @@ def analyse(dirs, out: Path, profile: dict, pours: Path | None = None, pour_csv:
                                       for cm, x in v["by_chi_max"].items()}} for k, v in dep.items()},
          "table": T, "falling_check": check, "class_share": share,
          "chi_sharp_um": chi_sharp, "chi_max_um": chi_max, "chi_max_set_by": set_by,
+         "reticle": ({"source": str(reticle), "rows": len(dots), "sphere_curve": {k: v for k, v in curve.items()
+                                                                                    if k != "fits"},
+                      "by_base": {b: c["dots"] for b, c in cands.items()}} if dots else None),
          "chi_max_limits": {k: {"chi_um": v[0], "why": v[1]} for k, v in limits.items()},
          "chi_max_direct_um": chi_max_direct, "d_min_um": d_min, "d_min_source": d_min_src,
          "depth_sharp": depth_at(chi_sharp), "depth_max": depth_at(chi_max), "depth_direct": depth_at(chi_max_direct)}
@@ -656,6 +810,8 @@ def _write_table_csv(path: Path, T: dict):
 def profile_block(R: dict, source: str) -> dict:
     """The calibration block of the optics profile (Phase 4 reads it)."""
     T = R["table"]
+    if R.get("reticle"):
+        return _profile_block_v2(R, source)
     nodes = ", ".join(f"{s:g} um ({b} beads)" for s, b in zip(T["nodes_um"], T["beads"]))
     checked = sorted(float(s) for s in R["falling_check"])
     return {
@@ -698,6 +854,72 @@ def write_profile(path: Path, block: dict) -> None:
     src = f"LaCie: {block['source']} (sizer calibration, Phase 3, 2026-10-16)"
     p["sources"] = [s for s in p.get("sources", []) if "sizer calibration" not in s] + [src]
     path.write_text(json.dumps(p, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _profile_block_v2(R: dict, source: str) -> dict:
+    """profile_block with the reticle's dots in the table (the same keys, v2 wording, the nodes' sources)."""
+    T = R["table"]
+    rc_ = R["reticle"]
+    d = rc_["by_base"][R["edge"]["base"]]
+    beads = ", ".join(f"{s:g} um ({b} beads)" for s, b, src in zip(T["nodes_um"], T["beads"], T["source"])
+                      if src == "beads")
+    dots = ", ".join(f"{s:g}" for s, src in zip(T["nodes_um"], T["source"]) if src != "beads")
+    checked = sorted(float(s) for s in R["falling_check"])
+    block = profile_block({**R, "reticle": None}, source)
+    block["status"] = (f"Profile v2 ({R['made'][:10]}): the table is built on static beads through focus ({beads}) "
+                       f"and the PS20 reticle's chrome dots through focus ({dots} um). Each dot row is filed under "
+                       f"the chi a sphere shows at the same distance from focus (chrome blurs ~6 % slower with depth "
+                       f"than glass), and its reading is moved by the chrome-to-sphere edge shift "
+                       f"({d['shift_um']:+.2f} um: the small dots at focus read what the beads' common edge makes a "
+                       f"sphere read): the dots give how the reading grows with blur, the in-focus edge is the "
+                       f"sphere's (Ben, 2026-12-01). Size measure: {R['edge']['base']} "
+                       f"({R['base_chosen_because']}). Thin bead nodes replaced by dots: "
+                       f"{', '.join(f'{s:g}' for s in T.get('replaced_by_dots_um', [])) or 'none'}. Delta is held "
+                       f"at the end nodes' value beyond them. The falling beads check it"
+                       + (f" from {checked[0]:g} to {checked[-1]:g} um." if checked else "."))
+    lt = block["lookup_table"]
+    lt["source"] = T["source"]
+    lt["replaced_by_dots_um"] = T.get("replaced_by_dots_um", [])
+    lt["dot_edge_shift_um"] = d["shift_um"]
+    lt["sphere_curve"] = rc_["sphere_curve"]
+    lt["beyond"] = "Delta held at the end node's value (flagged table_extrapolated)"
+    return block
+
+
+def write_new_profile(base: Path, name: str, valid_from: str, block: dict, R: dict, out_rel: str) -> Path:
+    """A NEW profile file: the beads' profile copied, renamed, version + 1, valid from the given date, with this
+    calibration (d_min_provisional kept). um_per_px stays the base's (2026-12-01: 10.0, the datasheet; the reticle's
+    10.006 is within its own estimates' spread, Ben). Never written over an existing file."""
+    from datetime import date as _date
+    _date.fromisoformat(valid_from)
+    path = base.parent / f"{name}.json"
+    if path.exists():
+        raise SystemExit(f"{path} exists: a new profile is never written over; pick another name")
+    p = json.loads(base.read_text(encoding="utf-8"))
+    cal = p.get("calibration") or {}
+    keep = {k: cal[k] for k in ("d_min_provisional",) if k in cal}
+    p.update(name=name, version=int(p.get("version", 1)) + 1, valid_from=valid_from)
+    p["description"] = (f"The same set-up as {base.stem} (the camera, its window and the lens on its rail), "
+                        f"recalibrated with the PS20 reticle on {valid_from}: the look-up table now reaches "
+                        "1792 um through the chrome dots. A new lens, aperture, focus ring setting, working "
+                        "distance or camera position is a new profile file.")
+    scale = Path(R["reticle"]["source"]).parent / "phase4" / "scale.json"
+    if scale.is_file():
+        s = json.loads(scale.read_text(encoding="utf-8"))
+        p["um_per_px_status"] = (f"Measured with the PS20 on {valid_from} (reticle Phase 4): {s['um_per_px_v2']} +- "
+                                 f"{s['estimates_spread']} um/px over the dot array, both rulers and the dots' sizes "
+                                 f"(x vs y {s['x_vs_y_pct']:+.3f} %; distortion {s['array']['distortion_at_array_edge_pct']:+.3f} % "
+                                 f"at the array's edge). Kept at {p['um_per_px']}, the datasheet value: within the "
+                                 "estimates' own spread (Ben, 2026-12-01).")
+        p.setdefault("lens", {})["note"] = (f"Telecentric, measured {valid_from}: the scale changes "
+                                            f"{s['ruler_left_by_z']['telecentric_pct_over_12mm']:+.3f} % over 12 mm "
+                                            "of depth (reticle Phase 4).")
+    p["calibration"] = {**block, **keep}
+    p["sources"] = [x for x in p.get("sources", []) if "sizer calibration" not in x] + \
+        [f"LaCie: {R['reticle']['source'].replace('/Volumes/LaCie/', '')} (the PS20 reticle, Phase 3)",
+         f"LaCie: {out_rel} (sizer calibration with the reticle, profile v2, {R['made'][:10]})"]
+    path.write_text(json.dumps(p, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    return path
 
 
 # ---- figures and report ----------------------------------------------------------------------------------
@@ -821,6 +1043,28 @@ def report(R: dict, figs) -> str:
         d = R[key]
         if d:
             L.append(f"| depth at {name} | {d['mean_mm']} mm | spread across sizes +-{d['spread_pct']} % |")
+    if R.get("reticle"):
+        rc_, b = R["reticle"], R["edge"]["base"]
+        d = rc_["by_base"][b]
+        cv = rc_["sphere_curve"]
+        L += ["", "### The PS20 reticle's chrome dots (profile v2)\n",
+              f"From `{rc_['source']}` ({rc_['rows']} dot x depth rows). Dot nodes: "
+              f"{', '.join(f'{s:g}' for s in d['nodes_um'])} um. Replaced by them (thin bead nodes): "
+              f"{', '.join(f'{s:g}' for s in T.get('replaced_by_dots_um', [])) or 'none'}.",
+              f"- Filed under the chi a SPHERE shows at the same distance from focus: chi0 {cv['chi0_um']} um, k "
+              f"{cv['k_minus']} / {cv['k_plus']} um/mm (the median of {', '.join(cv['from'])}). The dots' own focus "
+              f"z {d['zf_dot_mm']} mm.",
+              f"- The chrome-to-sphere edge shift ({b}): {d['shift_um']:+.2f} um, taken off every dot reading: what "
+              f"the small dots read at focus (within {DOT_FOCUS_MM:g} mm) against the beads' common edge, each size "
+              "one vote (" + ", ".join(f"{k} um {v:+.2f}" for k, v in d["shift_votes_um"].items()) + ").",
+              f"- Cross-checks, dot minus beads of about its size at matched depth near focus: "
+              f"{DOT_PAIR[0]:g} / {DOT_PAIR[1]:g} um {d['pair_near_focus_um']} um, {DOT_PAIR_CHECK[0]:g} / "
+              f"{DOT_PAIR_CHECK[1]:g} um {d['check_near_focus_um']} um (2 beads). Each bead batch reads +-4 % of its "
+              "own at focus (the edge table above), so a single pair is no anchor.",
+              f"- Does chrome's reading GROW like glass's? {DOT_PAIR[0]:g} dot minus {DOT_PAIR[1]:g} beads against the "
+              "distance from focus: " + ", ".join(f"{u:+.1f} mm {v:+.1f}" for u, v in d["shift_by_u"]) + " um.",
+              "- Both size measures: " + "; ".join(f"{bb} shift {rc_['by_base'][bb]['shift_um']:+.2f} um"
+                                                   for bb in rc_["by_base"]) + "."]
     L += ["", "### What limits chi_max\n", "| limit | chi (um) | first failure |", "|---|---|---|"]
     for k, v in R["chi_max_limits"].items():
         L.append(f"| {k} | {v['chi_um']} | {v['why']} |")
@@ -923,13 +1167,31 @@ def main():
                     "--pours)")
     ap.add_argument("--frame-step", type=int, default=1, help="with --pours: measure every Nth frame")
     ap.add_argument("--write-profile", action="store_true", help="fill the optics profile's calibration block")
+    ap.add_argument("--reticle", type=Path, default=None, help="reticle_calibration's Phase 3 folder "
+                    "(reticle_through_focus.csv): the chrome dots join the table (profile v2)")
+    ap.add_argument("--new-profile", default=None, help="with --write-profile: write a NEW profile of this name "
+                    "(config/optics/<name>.json, never over an existing one) instead of filling the beads' own")
+    ap.add_argument("--valid-from", default=None, help="with --new-profile: its first capture date (YYYY-MM-DD)")
+    ap.add_argument("--base", choices=list(BASES), default=None, help="the size measure, instead of the rule's choice "
+                    "(2026-12-01, profile v2: halfmax, Ben; Blaisot's size saturates on drops much bigger than the "
+                    "blur and reads sharp ones > ~300 um ~3 %% small)")
     a = ap.parse_args()
+    if a.reticle and a.write_profile and not a.new_profile:
+        raise SystemExit("--reticle with --write-profile needs --new-profile: a table with the dots is a new profile, "
+                         "never written into the one the beads were taken with")
+    if a.new_profile and not a.valid_from:
+        raise SystemExit("--new-profile needs --valid-from")
     profile = optics.profile_for(a.beads[0])
-    R = analyse(a.beads, a.out, profile, a.pours, a.pour_classes, a.frame_step)
+    R = analyse(a.beads, a.out, profile, a.pours, a.pour_classes, a.frame_step, a.reticle, a.base)
     print(f"edge: {R['edge']['base']} - {R['edge']['offset_um']} um; chi_sharp {R['chi_sharp_um']} um; chi_max "
           f"{R['chi_max_um']} um ({R['chi_max_set_by']}); chi_max_direct {R['chi_max_direct_um']} um; d_min "
           f"{R['d_min_um']} um")
-    if a.write_profile:
+    if a.write_profile and a.new_profile:
+        path = write_new_profile(optics.PROFILE_DIR / f"{profile['name']}.json", a.new_profile, a.valid_from,
+                                 profile_block(R, str(a.out).replace("/Volumes/LaCie/", "")), R,
+                                 str(a.out).replace("/Volumes/LaCie/", ""))
+        print("NEW profile written:", path)
+    elif a.write_profile:
         path = optics.PROFILE_DIR / f"{profile['name']}.json"
         write_profile(path, profile_block(R, str(a.out).replace("/Volumes/LaCie/", "")))
         print("profile written:", path)

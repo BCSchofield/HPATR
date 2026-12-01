@@ -237,13 +237,28 @@ def locate(T: np.ndarray, cx: float, cy: float, d_px: float, nearest: bool = Tru
 
 
 def edge_sizes(Tc: np.ndarray, m: np.ndarray, core: float, um_per_px: float, tau: float | None,
-               levels=()) -> dict:
+               levels=(), wedge: dict | None = None) -> dict:
     """The level-curve diameters (filled `d_l<l>` and raw `draw_l<l>`) for `levels` plus the Blaisot levels and 0.5,
-    and with tau the blur width chi_um, the contrast-corrected size d_blaisot_um and C0."""
+    and with tau the blur width chi_um, the contrast-corrected size d_blaisot_um and C0.
+
+    `wedge` (the PS20 reticle's dot column, 2026-12-01): measure on two opposite wedges only, {"centre": (x, y) in
+    Tc's pixels, "axis": (ux, uy) unit, "half_deg": 45}: the pixels within half_deg of perpendicular to `axis`, each
+    side (the column's neighbours sit along the axis, so their blur stays out). A level's diameter is then that of
+    the circle with the same area inside the wedges (area = theta r^2 / 2, theta = 4 half_deg). None (the default,
+    every existing caller): the whole region, exactly as before."""
     row = {}
     U = cv2.resize(Tc, None, fx=UPSAMPLE, fy=UPSAMPLE, interpolation=cv2.INTER_CUBIC)
     near = cv2.resize(cv2.dilate(m.astype(np.uint8), np.ones((5, 5), np.uint8)), (U.shape[1], U.shape[0]),
                       interpolation=cv2.INTER_NEAREST).astype(bool)
+    inw, theta = None, 2 * math.pi
+    if wedge is not None:
+        half = math.radians(float(wedge.get("half_deg", 45.0)))
+        yy, xx = np.mgrid[0:U.shape[0], 0:U.shape[1]]
+        dx = (xx + 0.5) / UPSAMPLE - 0.5 - float(wedge["centre"][0])        # Tc pixel coordinates
+        dy = (yy + 0.5) / UPSAMPLE - 0.5 - float(wedge["centre"][1])
+        ux, uy = (float(v) for v in wedge["axis"])
+        inw = np.abs(dx * ux + dy * uy) <= math.sin(half) * np.hypot(dx, dy)
+        theta = 4 * half
     for l in sorted(set(levels) | set(BLAISOT_LEVELS) | {0.5}):
         thr = core + l * (1.0 - core)
         reg = (U < thr) & near
@@ -253,8 +268,12 @@ def edge_sizes(Tc: np.ndarray, m: np.ndarray, core: float, um_per_px: float, tau
         n, lab, stats, _c = cv2.connectedComponentsWithStats(reg.astype(np.uint8), connectivity=8)
         big = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
         comp_l = lab == big
-        a_raw = float(comp_l.sum())
-        a_fill = float(fill_holes(comp_l).sum())
+        if inw is None:
+            a_raw = float(comp_l.sum())
+            a_fill = float(fill_holes(comp_l).sum())
+        else:
+            a_raw = float((comp_l & inw).sum()) * 2 * math.pi / theta      # the full circle's area, from the wedges
+            a_fill = float((fill_holes(comp_l) & inw).sum()) * 2 * math.pi / theta
         row[f"d_l{l:.2f}"] = round(2 * math.sqrt(a_fill / math.pi) / UPSAMPLE * um_per_px, 3)
         row[f"draw_l{l:.2f}"] = round(2 * math.sqrt(a_raw / math.pi) / UPSAMPLE * um_per_px, 3)
     r25, r61, r77 = (row[f"d_l{l:.2f}"] / 2 for l in BLAISOT_LEVELS)

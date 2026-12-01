@@ -44,14 +44,34 @@ def two_lenses(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_the_real_profile_is_the_current_set_up_at_10_um_per_px(monkeypatch):
+def test_the_real_profiles_v1_then_v2_both_at_10_um_per_px(monkeypatch):
+    """Profile v2 (2026-12-01): the same set-up recalibrated with the PS20 reticle, valid from 2026-11-23. Older captures
+    keep v1; the rig stamps the newest; both are 10.0 um/px, so a module's import-time scale needs no path."""
     monkeypatch.delenv(optics.ENV_DIR, raising=False)
     monkeypatch.delenv(optics.ENV_PROFILE, raising=False)
     p = optics.current()
-    assert p["name"] == "lens1_2026-10" and p["um_per_px"] == 10.0
-    assert optics.profile_for() is p and optics.um_per_px("/Volumes/LaCie/Experiments/2026/10/12/r") == 10.0
-    assert optics.mm2_per_px() == pytest.approx(1e-4)
-    assert set(p["calibration"]) >= {"edge_level", "chi_max_um", "d_min_um", "depth_mm", "lookup_table"}
+    assert p["name"] == "lens1_2026-11" and p["um_per_px"] == 10.0 and p["valid_from"] == "2026-11-23"
+    assert optics.profile_for("/Volumes/LaCie/Experiments/2026/10/12/r")["name"] == "lens1_2026-10"
+    assert optics.profile_for("/Volumes/LaCie/Experiments/2026/11/22/r")["name"] == "lens1_2026-10"
+    assert optics.profile_for("/Volumes/LaCie/Experiments/2026/11/23/r")["name"] == "lens1_2026-11"
+    assert optics.um_per_px() == 10.0 and optics.mm2_per_px() == pytest.approx(1e-4)
+    with pytest.raises(optics.OpticsProfileError, match="several optics profiles"):
+        optics.profile_for()                                              # the calibrations differ: never guessed
+    for q in optics.profiles():
+        assert set(q["calibration"]) >= {"edge_level", "chi_max_um", "d_min_um", "depth_mm", "lookup_table"}
+    v2 = p["calibration"]["lookup_table"]
+    assert max(v2["nodes_um"]) == 1791.7 and "reticle dot" in v2["source"]
+
+
+def test_one_scale_on_disk_answers_an_undated_question(tmp_path, monkeypatch):
+    d = tmp_path / "optics"
+    _profile(d, "lens1", "2025-01-01", 10.0)
+    _profile(d, "lens1_recal", "2026-11-23", 10.0)
+    monkeypatch.setenv(optics.ENV_DIR, str(d))
+    monkeypatch.delenv(optics.ENV_PROFILE, raising=False)
+    assert optics.um_per_px() == 10.0                                      # one scale: one answer
+    with pytest.raises(optics.OpticsProfileError, match="several optics profiles"):
+        optics.profile_for(tmp_path / "Real_Data")                         # but the profile itself is still refused
 
 
 def test_phase_0_changes_no_number_anywhere(monkeypatch):
@@ -78,6 +98,33 @@ def test_otherwise_the_capture_date_decides(two_lenses):
     assert optics.profile_for(two_lenses / "2027" / "02" / "01" / "r")["name"] == "lens3x"
     assert optics.profile_for(_run(two_lenses / "2027" / "02" / "02" / "r", None))["name"] == "lens3x"
     assert optics.current()["name"] == "lens3x"                                # the newest: what the rig has now
+
+
+def test_a_run_without_a_dated_path_is_dated_by_its_own_timestamp(two_lenses):
+    """The Taguchi and CCD campaigns' run folders carry no date in their paths and predate the stamped name: the
+    Timestamp GUI_Clean records on every run dates them (2026-12-01, when the second real profile arrived)."""
+    def run(folder, stamp):
+        folder.mkdir(parents=True)
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Metadata"
+        ws.append(["Field", "Value"])
+        ws.append(["Timestamp", stamp])
+        wb.save(folder / "run_summary.xlsx")
+        return folder
+    old = run(two_lenses / "Taguchi" / "MAX TEST", "2026-10-01 12:06:06")
+    new = run(two_lenses / "Box" / "first", "2027-03-02 09:00:00")
+    assert optics.profile_for(old)["name"] == "lens1" and optics.um_per_px(old / "shadowgraph") == 10.0
+    assert optics.profile_for(new)["name"] == "lens3x"
+
+
+def test_an_analysis_folder_named_by_its_date_is_dated(two_lenses):
+    """analysis/2026-10-15 (bead_calibration's output, which sizer_calibration reads): a whole YYYY-MM-DD folder name
+    dates it; a name that only contains a date does not."""
+    assert optics.profile_for(two_lenses / "analysis" / "2026-10-15")["name"] == "lens1"
+    assert optics.profile_for(two_lenses / "analysis" / "2027-02-01" / "x.csv")["name"] == "lens3x"
+    with pytest.raises(optics.OpticsProfileError, match="several optics profiles"):
+        optics.profile_for(two_lenses / "analysis" / "reticle_2027-02-01")
 
 
 def test_with_two_set_ups_an_undated_path_is_refused_not_guessed(two_lenses, monkeypatch):

@@ -11,7 +11,10 @@ Which profile a capture used, in this order:
   1. HPATR_OPTICS_PROFILE in the environment (a profile name): forces one, e.g. for a tool run on old data;
   2. the run's own run_summary.xlsx, field "Optics profile" (GUI_Clean writes it from 2026-10-15), found in the
      given folder or any folder above it (so a path inside a run's analysis folder works too);
-  3. the capture date in the path (.../YYYY/MM/DD/...): the latest profile whose valid_from is on or before it;
+  3. the capture date: in the path (.../YYYY/MM/DD/..., or a folder named YYYY-MM-DD as the analysis folders are,
+     e.g. analysis/2026-10-15), else the run's own run_summary.xlsx field "Timestamp"
+     (GUI_Clean records it on every run; 2026-12-01: the Taguchi and CCD campaigns' folders carry no date in their
+     paths): the latest profile whose valid_from is on or before it;
   4. the only profile, if there is just one.
 Otherwise it is ambiguous and an OpticsProfileError says so: with two set-ups on disk, a wrong scale must never be
 picked silently.
@@ -34,7 +37,7 @@ PROFILE_DIR = Path(__file__).resolve().parents[2] / "config" / "optics"
 ENV_PROFILE = "HPATR_OPTICS_PROFILE"
 ENV_DIR = "HPATR_OPTICS_DIR"            # tests: profiles from another folder
 REQUIRED = ("name", "valid_from", "um_per_px")
-DATE_RE = re.compile(r"(?:^|[\\/])(20\d\d)[\\/](\d\d)[\\/](\d\d)(?:[\\/]|$)")
+DATE_RE = re.compile(r"(?:^|[\\/])(20\d\d)([\\/-])(\d\d)\2(\d\d)(?:[\\/]|$)")   # .../YYYY/MM/DD/... or a YYYY-MM-DD folder
 
 
 class OpticsProfileError(ValueError):
@@ -87,7 +90,8 @@ def current() -> dict:
     return profiles()[-1]
 
 
-def _named_in_run(path: Path) -> str | None:
+def _run_field(path: Path, field: str):
+    """A Metadata field of the first run_summary.xlsx at or above path (None if absent or unreadable)."""
     for folder in [path] + list(path.parents)[:6]:
         x = folder / "run_summary.xlsx"
         if x.is_file():
@@ -97,15 +101,33 @@ def _named_in_run(path: Path) -> str | None:
                 try:
                     if "Metadata" in wb.sheetnames:
                         for r in wb["Metadata"].iter_rows(min_row=2, values_only=True):
-                            if r and r[0] is not None and str(r[0]).strip() == "Optics profile":
-                                v = str(r[1] or "").strip()
-                                return v if v and v.upper() != "NOT RECORDED" else None
+                            if r and r[0] is not None and str(r[0]).strip() == field:
+                                return r[1]
                 finally:
                     wb.close()
             except Exception:                                  # noqa: BLE001 -- unreadable: fall through to the date
                 return None
             return None
     return None
+
+
+def _named_in_run(path: Path) -> str | None:
+    v = str(_run_field(path, "Optics profile") or "").strip()
+    return v if v and v.upper() != "NOT RECORDED" else None
+
+
+def _stamped_date(path: Path) -> date | None:
+    """The capture date the run recorded itself (run_summary.xlsx, "Timestamp", e.g. '2026-10-01 12:06:06')."""
+    from datetime import datetime
+    v = _run_field(path, "Timestamp")
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, date):
+        return v
+    try:
+        return date.fromisoformat(str(v).strip()[:10]) if v is not None else None
+    except ValueError:
+        return None
 
 
 def _date_in(path: Path) -> date | None:
@@ -115,7 +137,7 @@ def _date_in(path: Path) -> date | None:
     if m is None:
         return None
     try:
-        return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        return date(int(m.group(1)), int(m.group(3)), int(m.group(4)))
     except ValueError:
         return None
 
@@ -131,6 +153,8 @@ def profile_for(path=None) -> dict:
         if named:
             return load(named)
         d = _date_in(path.resolve() if path.exists() else path)
+        if d is None:
+            d = _stamped_date(path)
         if d is not None:
             valid = [p for p in profiles() if p["_valid_from"] <= d]
             if valid:
@@ -145,6 +169,13 @@ def profile_for(path=None) -> dict:
 
 
 def um_per_px(path=None) -> float:
+    """The scale a capture was taken at. With no path (a module's import-time constant), and every profile on disk at
+    the same scale, that scale: the question has one answer (2026-12-01: lens1_2026-10 and its recalibration
+    lens1_2026-11 are both 10.0). Profiles at different scales still refuse to guess (profile_for)."""
+    if path is None and not os.environ.get(ENV_PROFILE):
+        scales = {float(p["um_per_px"]) for p in profiles()}
+        if len(scales) == 1:
+            return scales.pop()
     return float(profile_for(path)["um_per_px"])
 
 
